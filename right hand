@@ -1,0 +1,958 @@
+#include <Wire.h>
+#include <HijelHID_BLEMouse.h>
+#include <math.h>
+
+#define DEBUG_MODE 1
+
+HijelBLEMouse mouse("SOONSU Pickaxe");
+
+const int MPU = 0x68;
+
+// =================================
+//           공격 설정
+// =================================
+
+// 공격: 손잡이 각도 대신 중력 기준 상하 가속도 사용
+const float armAccelThreshold = 0.28f; // g, 회전 보정 후 하강 가속도
+const float armLiftThreshold = 0.20f;  // g, 상승 준비
+const float wristLever = 0.07f;       // m, 손목 회전 보정용 가정값
+const float armConfirmTime = 0.020f;  // 초, 하강 신호 확인
+const float prepareThreshold = 60.0f; // 채굴 방향 판정용
+const unsigned long attackWindow = 700; // 상승 준비 유효 시간
+const unsigned long attackDecisionTime = 200; // 하강 판정 최대 시간
+
+// =================================
+//           채굴 설정
+// =================================
+
+float motionThreshold = 100.0;
+float miningStrokeAngle = 15.0;
+float miningMotionAngle = 10.0;
+
+const unsigned long mineWindow = 200;
+const unsigned long mineHoldTime = 200;
+
+// =================================
+//           우클릭 설정
+// =================================
+
+float rightThreshold = 300.0;
+
+// =================================
+//           손목 자세 설정
+// =================================
+
+float normalAngle = 30.0;
+float twistAngle = 45.0;
+
+// 0 = X, 1 = Y, 2 = Z
+int verticalAxis = 0;
+int handleAxis = 1;
+
+int downDir = -1;
+int rightDir = 1;
+
+const unsigned long clickDuration = 25;
+
+// =================================
+//           센서 변수
+// =================================
+
+int16_t rawAccel[3];
+int16_t rawGyro[3];
+
+float accel[3];
+float gyro[3];
+
+float gyroOffset[3] = {0, 0, 0};
+float gravity[3] = {0, 0, 0};
+
+float referenceAngle = 0;
+float wristAngle = 0;
+
+float verticalAccel = 0;
+float verticalVelocity = 0;
+float previousOmega[3] = {0, 0, 0};
+float angularAcceleration = 0;
+float armScore = 0;
+bool omegaValid = false;
+
+bool armReady = false;
+bool armDownActive = false;
+float armUpEvidence = 0;
+float armDownEvidence = 0;
+unsigned long armUpAt = 0;
+unsigned long armDownAt = 0;
+
+bool haveNormalPose = false;
+unsigned long lastNormalAt = 0;
+float rollSinceNormal = 0;
+
+unsigned long lastMicros = 0;
+
+// =================================
+//           동작 상태
+// =================================
+
+bool wasPaired = false;
+
+bool leftPressed = false;
+bool rightPressed = false;
+
+bool mining = false;
+bool rightReady = false;
+
+bool normalPose = false;
+bool twistedPose = false;
+
+bool downWasValid = false;
+bool repeatDown = false;
+
+// 0 = 정지, -1 = 상승, 1 = 하강
+int phase = 0;
+
+float upAngle = 0;
+float downAngle = 0;
+
+float miningAngle = 0;
+int miningDirection = 0;
+
+unsigned long lastDownAt = 0;
+unsigned long lastGestureMotion = 0;
+
+unsigned long repeatFrom = 0;
+unsigned long lastMine = 0;
+
+unsigned long leftPressTime = 0;
+unsigned long rightPressTime = 0;
+
+unsigned long lastDebug = 0;
+
+// =================================
+//           디버깅 출력
+// =================================
+
+void debugMessage(const char* message) {
+
+#if DEBUG_MODE
+  Serial.println(message);
+#endif
+
+}
+
+// =================================
+//           센서 읽기
+// =================================
+
+int16_t read16() {
+
+  uint8_t high = Wire.read();
+  uint8_t low = Wire.read();
+
+  return (int16_t)((high << 8) | low);
+}
+
+bool readSensor() {
+
+  Wire.beginTransmission(MPU);
+  Wire.write(0x3B);
+
+  if (Wire.endTransmission(false) != 0)
+    return false;
+
+  if (Wire.requestFrom(MPU, 14) != 14)
+    return false;
+
+  for (int i = 0; i < 3; i++) {
+    rawAccel[i] = read16();
+  }
+
+  // 온도 데이터 건너뛰기
+  read16();
+
+  for (int i = 0; i < 3; i++) {
+    rawGyro[i] = read16();
+  }
+
+  return true;
+}
+
+void writeRegister(byte reg, byte value) {
+
+  Wire.beginTransmission(MPU);
+  Wire.write(reg);
+  Wire.write(value);
+  Wire.endTransmission();
+}
+
+float magnitude(float x, float y, float z) {
+
+  return sqrtf(x*x + y*y + z*z);
+}
+
+// =================================
+//           각도 계산
+// =================================
+
+float wrapAngle(float angle) {
+
+  while (angle > 180) angle -= 360;
+  while (angle < -180) angle += 360;
+
+  return angle;
+}
+
+float gravityAngle() {
+
+  int axisA = (handleAxis + 1) % 3;
+  int axisB = (handleAxis + 2) % 3;
+
+  return atan2f(
+    gravity[axisB],
+    gravity[axisA]
+  ) * RAD_TO_DEG;
+}
+
+// =================================
+//           자세 및 가속도 추정
+// =================================
+
+void updatePose(float dt) {
+
+  for (int i = 0; i < 3; i++) {
+
+    accel[i] = rawAccel[i] / 4096.0;
+
+    gyro[i] =
+      (rawGyro[i] - gyroOffset[i]) / 16.4;
+  }
+
+  float wx = gyro[0] * DEG_TO_RAD;
+  float wy = gyro[1] * DEG_TO_RAD;
+  float wz = gyro[2] * DEG_TO_RAD;
+
+  float gx = gravity[0];
+  float gy = gravity[1];
+  float gz = gravity[2];
+
+  // 자이로 기반 중력 방향 추정
+  gravity[0] += (gy*wz - gz*wy) * dt;
+  gravity[1] += (gz*wx - gx*wz) * dt;
+  gravity[2] += (gx*wy - gy*wx) * dt;
+
+  float accelSize = magnitude(
+    accel[0], accel[1], accel[2]
+  );
+
+  float gyroSize = magnitude(
+    gyro[0], gyro[1], gyro[2]
+  );
+
+  // 정지 상태에 가까울 때 중력 보정
+  if (accelSize > 0.85 &&
+      accelSize < 1.15 &&
+      gyroSize < 80.0) {
+
+    float alpha = dt / (0.2 + dt);
+
+    for (int i = 0; i < 3; i++) {
+
+      gravity[i] =
+        gravity[i] * (1.0 - alpha) +
+        (accel[i] / accelSize) * alpha;
+    }
+  }
+
+  float gLength = magnitude(
+    gravity[0], gravity[1], gravity[2]
+  );
+
+  if (gLength > 0.01) {
+
+    for (int i = 0; i < 3; i++) {
+      gravity[i] /= gLength;
+    }
+  }
+
+  // 가속도계의 정지 중력 성분을 빼고, 지구 기준 위쪽으로 투영
+  float upAccel = 0;
+  for (int i = 0; i < 3; i++) {
+    upAccel += (accel[i] - gravity[i]) * gravity[i];
+  }
+  verticalAccel += (upAccel - verticalAccel) * dt / (0.012f + dt);
+  // 짧은 동작에서만 사용하는 누설 적분 속도 (정확한 이동 속도 아님)
+  verticalVelocity = (verticalVelocity + verticalAccel * 9.81f * dt)
+                     / (1.0f + dt / 0.22f);
+
+  // 손목만 빠르게 돌릴 때 발생하는 회전 가속도를 근사적으로 차감
+  float omega[3] = {wx, wy, wz};
+  float alpha[3] = {0, 0, 0};
+  for (int i = 0; i < 3; i++) {
+    if (omegaValid) alpha[i] = (omega[i] - previousOmega[i]) / dt;
+    previousOmega[i] = omega[i];
+  }
+  omegaValid = true;
+  float alphaSize = magnitude(alpha[0], alpha[1], alpha[2]);
+  angularAcceleration += (alphaSize - angularAcceleration) * dt / (0.025f + dt);
+  float omegaSquared = wx*wx + wy*wy + wz*wz;
+  float rotationPenalty = wristLever * hypotf(omegaSquared, angularAcceleration) / 9.81f;
+  armScore = fmaxf(0.0f, -verticalAccel - rotationPenalty);
+
+  // 기존 손목 자세 인식
+  int axisA = (handleAxis + 1) % 3;
+  int axisB = (handleAxis + 2) % 3;
+
+  float projection = sqrtf(
+
+    gravity[axisA] * gravity[axisA] +
+    gravity[axisB] * gravity[axisB]
+  );
+
+  if (projection < 0.25) {
+
+    normalPose = false;
+    twistedPose = false;
+
+    return;
+  }
+
+  wristAngle = wrapAngle(
+    gravityAngle() - referenceAngle
+  );
+
+  normalPose =
+    fabsf(wristAngle) <= normalAngle;
+
+  twistedPose =
+    fabsf(wristAngle) >= twistAngle &&
+    fabsf(wristAngle) <= 135.0;
+}
+
+// =================================
+//           동작 초기화
+// =================================
+
+void resetGesture() {
+
+  phase = 0;
+
+  upAngle = 0;
+  downAngle = 0;
+
+  downWasValid = false;
+  repeatDown = false;
+
+  miningAngle = 0;
+  miningDirection = 0;
+}
+
+// =================================
+//           공격
+// =================================
+
+void attack() {
+
+  mouse.setButton(MouseButton::Left, true);
+
+  leftPressed = true;
+  leftPressTime = millis();
+
+  armReady = false;
+  armDownActive = false;
+  armUpEvidence = 0;
+  armDownEvidence = 0;
+
+  debugMessage("ATTACK");
+}
+
+// =================================
+//           팔 전체 공격 판단 (채굴과 독립)
+// =================================
+void resetArm() {
+  armReady = false;
+  armDownActive = false;
+  armUpEvidence = 0;
+  armDownEvidence = 0;
+}
+
+void processArmAttack(float vertical, float dt, unsigned long now) {
+  if (mining || rightPressed) {
+    resetArm();
+    return;
+  }
+
+  // 팔을 올리거나 손잡이를 위로 회전하면 공격 준비
+  bool lifting = vertical < -prepareThreshold ||
+                 (verticalAccel > armLiftThreshold && vertical < 35.0f &&
+                  verticalVelocity > 0.03f);
+  if (lifting) {
+    armUpEvidence += dt;
+    if (armUpEvidence >= armConfirmTime) {
+      armReady = true;
+      armUpAt = now;
+      armDownActive = false;
+      armDownEvidence = 0;
+    }
+    return;
+  }
+  armUpEvidence = 0;
+
+  if (!armReady) return;
+  if (now - armUpAt > attackWindow) {
+    resetArm();
+    return;
+  }
+
+  // 실제로 내려가는 방향인지 확인 (회전 또는 짧은 구간의 속도 추정)
+  bool descending = vertical > 35.0f || verticalVelocity < -0.05f;
+  if (!armDownActive && descending && -verticalAccel > 0.12f) {
+    armDownActive = true;
+    armDownAt = now;
+  }
+  if (!armDownActive) return;
+  if (now - armDownAt >= attackDecisionTime) {
+    resetArm();
+    return;
+  }
+
+  if (descending && armScore >= armAccelThreshold) {
+    armDownEvidence += dt;
+  } else {
+    armDownEvidence = 0;
+  }
+  // 200ms를 기다리지 않고 기준을 만족한 즉시 클릭
+  if (armDownEvidence >= armConfirmTime && !leftPressed) {
+    attack();
+  }
+}
+
+// =================================
+//           채굴 시작
+// =================================
+
+void startMining() {
+
+  resetArm();
+  mining = true;
+
+  miningAngle = 0;
+  miningDirection = 0;
+
+  lastMine = millis();
+
+  if (!leftPressed) {
+
+    mouse.setButton(MouseButton::Left, true);
+
+    leftPressed = true;
+  }
+
+  debugMessage("MINING START");
+}
+
+// =================================
+//           채굴 종료
+// =================================
+
+void stopMining() {
+
+  if (leftPressed) {
+
+    mouse.setButton(MouseButton::Left, false);
+  }
+
+  mining = false;
+  leftPressed = false;
+
+  resetGesture();
+  resetArm();
+
+  debugMessage("MINING STOP");
+}
+
+// =================================
+//           상하 동작 판단
+// =================================
+
+void processSwing(
+  float vertical,
+  float twistSpeed,
+  float dt,
+  unsigned long now
+) {
+
+  bool validVertical =
+
+    fabsf(vertical) >
+      fabsf(twistSpeed) * 1.3;
+
+  // ===============================
+  //           채굴 유지
+  // ===============================
+
+  if (mining) {
+
+    if (validVertical &&
+        fabsf(vertical) > motionThreshold) {
+
+      int direction = vertical > 0 ? 1 : -1;
+
+      if (direction != miningDirection) {
+
+        miningAngle = 0;
+        miningDirection = direction;
+      }
+
+      miningAngle += fabsf(vertical) * dt;
+
+      if (miningAngle >= miningMotionAngle) {
+
+        lastMine = now;
+        miningAngle = 0;
+      }
+
+    } else {
+
+      miningAngle = 0;
+    }
+
+    return;
+  }
+
+  // 오랫동안 움직이지 않으면 초기화
+  if (now - lastGestureMotion > attackWindow) {
+
+    resetGesture();
+  }
+
+  if (!validVertical) return;
+
+  // ===============================
+  //           위로 올리기
+  // ===============================
+
+  if (vertical < -prepareThreshold) {
+
+    if (phase != -1) {
+
+      downWasValid =
+        phase == 1 &&
+        downAngle >= miningStrokeAngle;
+
+      phase = -1;
+
+      upAngle = 0;
+    }
+
+    upAngle += -vertical * dt;
+
+    lastGestureMotion = now;
+
+    return;
+  }
+
+  // ===============================
+  //           아래로 휘두르기
+  // ===============================
+
+  if (vertical > prepareThreshold) {
+
+    // 새로운 하강 동작 시작
+    if (phase != 1) {
+
+      // 짧은 상하 왕복이 반복되는지 확인
+      repeatDown =
+
+        phase == -1 &&
+        downWasValid &&
+        upAngle >= miningStrokeAngle &&
+        now - lastDownAt <= mineWindow;
+
+      phase = 1;
+
+      downAngle = 0;
+      repeatFrom = lastDownAt;
+    }
+
+    lastDownAt = now;
+    lastGestureMotion = now;
+
+    // 하강 각도 누적
+    downAngle += vertical * dt;
+
+    // =============================
+    //       반복 동작 → 채굴
+    // =============================
+
+    if (repeatDown &&
+        downAngle >= miningStrokeAngle &&
+        now - repeatFrom <= mineWindow &&
+        !rightPressed) {
+
+      startMining();
+
+      return;
+    }
+
+
+  }
+}
+
+// =================================
+//           초기 설정
+// =================================
+
+void setup() {
+
+#if DEBUG_MODE
+  Serial.begin(115200);
+#endif
+
+  Wire.begin(21, 22);
+  Wire.setClock(400000);
+
+  // MPU6050 활성화
+  writeRegister(0x6B, 0x00);
+
+  // 자이로 ±2000도/초
+  writeRegister(0x1B, 0x18);
+
+  // 가속도 ±8g
+  writeRegister(0x1C, 0x10);
+
+  // 빠른 반응 필터
+  writeRegister(0x1A, 0x01);
+
+  // 내부 샘플링 1000Hz
+  writeRegister(0x19, 0x00);
+
+  delay(1000);
+
+  debugMessage("Hold pickaxe normally!");
+  debugMessage("Keep sensor still!");
+
+  int samples = 0;
+
+  unsigned long start = millis();
+
+  // 자동 영점 보정
+  while (samples < 300 &&
+         millis() - start < 5000) {
+
+    if (readSensor()) {
+
+      for (int i = 0; i < 3; i++) {
+
+        gyroOffset[i] += rawGyro[i];
+
+        gravity[i] += rawAccel[i] / 4096.0;
+      }
+
+      samples++;
+    }
+
+    delay(5);
+  }
+
+  if (samples < 300) {
+
+    debugMessage("MPU6050 ERROR");
+
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  for (int i = 0; i < 3; i++) {
+
+    gyroOffset[i] /= samples;
+    gravity[i] /= samples;
+  }
+
+  float length = magnitude(
+    gravity[0], gravity[1], gravity[2]
+  );
+
+  if (length < 0.1) {
+
+    debugMessage("CALIBRATION ERROR");
+
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  for (int i = 0; i < 3; i++) {
+
+    gravity[i] /= length;
+  }
+
+  referenceAngle = gravityAngle();
+
+  debugMessage("Calibration OK!");
+
+  // 기존 블루투스 설정 유지
+  mouse.begin();
+
+  debugMessage("Bluetooth Ready!");
+  debugMessage("PICKAXE READY!");
+
+  lastMicros = micros();
+}
+
+// =================================
+//           반복 실행
+// =================================
+
+void loop() {
+
+  unsigned long now = millis();
+
+  bool paired = mouse.isPaired();
+
+  // ===============================
+  //           블루투스 연결
+  // ===============================
+
+  if (!paired) {
+
+    if (wasPaired) {
+
+      mining = false;
+
+      leftPressed = false;
+      rightPressed = false;
+
+      resetGesture();
+      resetArm();
+    }
+
+    wasPaired = false;
+
+  } else if (!wasPaired) {
+
+    mouse.releaseAll();
+
+    mining = false;
+
+    leftPressed = false;
+    rightPressed = false;
+
+    rightReady = false;
+
+    resetGesture();
+    resetArm();
+    haveNormalPose = false;
+    rollSinceNormal = 0;
+
+    wasPaired = true;
+
+    debugMessage("CONNECTED!");
+  }
+
+  // ===============================
+  //           클릭 자동 해제
+  // ===============================
+
+  if (paired) {
+
+    if (leftPressed &&
+        !mining &&
+        now - leftPressTime >= clickDuration) {
+
+      mouse.setButton(MouseButton::Left, false);
+
+      leftPressed = false;
+    }
+
+    if (rightPressed &&
+        now - rightPressTime >= clickDuration) {
+
+      mouse.setButton(MouseButton::Right, false);
+
+      rightPressed = false;
+    }
+
+    // 채굴 중 200ms 동안 움직임이 없으면 종료
+    if (mining &&
+        now - lastMine >= mineHoldTime) {
+
+      stopMining();
+    }
+  }
+
+  // ===============================
+  //           센서 읽기
+  // ===============================
+
+  if (!readSensor()) {
+
+    if (paired && mining) {
+
+      stopMining();
+    }
+
+    resetGesture();
+    resetArm();
+    omegaValid = false;
+    verticalVelocity = 0;
+
+    lastMicros = micros();
+
+    delay(1);
+
+    return;
+  }
+
+  unsigned long currentMicros = micros();
+
+  float dt =
+
+    (currentMicros - lastMicros) / 1000000.0;
+
+  lastMicros = currentMicros;
+
+  if (dt <= 0 || dt > 0.05) {
+
+    if (paired && mining) {
+
+      stopMining();
+    }
+
+    resetGesture();
+    resetArm();
+    omegaValid = false;
+    verticalVelocity = 0;
+
+    return;
+  }
+
+  // 블루투스 연결 전에도 자세 추정 유지
+  updatePose(dt);
+
+  float vertical =
+
+    gyro[verticalAxis] * downDir;
+
+  float twistSpeed = gyro[handleAxis];
+
+  float horizontal = (
+
+    gyro[0] * gravity[0] +
+    gyro[1] * gravity[1] +
+    gyro[2] * gravity[2]
+
+  ) * rightDir;
+
+  now = millis();
+
+  if (!paired) {
+
+    delay(1);
+
+    return;
+  }
+
+  // 정상 자세를 잃는 짧은 구간 중, 손잡이가 수직에 가까워져
+  // 각도를 판정할 수 없는 경우에만 공격 준비를 잠깐 유지한다.
+  // 우클릭 판정 및 채굴에는 기존 자세 조건을 그대로 사용한다.
+  if (normalPose) {
+    haveNormalPose = true;
+    lastNormalAt = now;
+    rollSinceNormal = 0;
+  } else {
+    rollSinceNormal += fabsf(twistSpeed) * dt;
+  }
+  int axisA = (handleAxis + 1) % 3;
+  int axisB = (handleAxis + 2) % 3;
+  float projection = hypotf(gravity[axisA], gravity[axisB]);
+  bool attackPose = normalPose ||
+    (haveNormalPose && !twistedPose && projection < 0.25f &&
+     now - lastNormalAt <= attackDecisionTime && rollSinceNormal < 15.0f);
+
+  if (!normalPose) {
+    if (mining) stopMining();
+    resetGesture();
+  }
+  if (!attackPose || rightPressed) {
+    resetArm();
+    if (leftPressed && !mining) {
+      mouse.setButton(MouseButton::Left, false);
+      leftPressed = false;
+    }
+  } else {
+    processArmAttack(vertical, dt, now);
+  }
+
+  if (normalPose && !rightPressed) {
+    processSwing(vertical, twistSpeed, dt, now);
+  }
+
+  // ===============================
+  //           우클릭
+  // ===============================
+
+  if (horizontal < 80.0) {
+
+    rightReady = true;
+  }
+
+  if (twistedPose &&
+      rightReady &&
+      !rightPressed &&
+      !leftPressed &&
+      !mining &&
+      horizontal > rightThreshold &&
+      fabsf(horizontal) >
+        fabsf(twistSpeed) * 1.5) {
+
+    mouse.setButton(MouseButton::Right, true);
+
+    rightPressed = true;
+    rightReady = false;
+
+    rightPressTime = millis();
+
+    resetArm();
+    debugMessage("RIGHT CLICK");
+  }
+
+  // ===============================
+  //           디버깅 출력
+  // ===============================
+
+#if DEBUG_MODE
+
+  if (now - lastDebug >= 100) {
+
+    lastDebug = now;
+
+    Serial.print("Vertical:");
+    Serial.print(vertical, 1);
+
+    Serial.print(" | Angle:");
+    Serial.print(downAngle, 1);
+
+    Serial.print(" | UpG:");
+    Serial.print(verticalAccel, 2);
+
+    Serial.print(" | ArmScore:");
+    Serial.print(armScore, 2);
+
+    Serial.print(" | Armed:");
+    Serial.print(armReady);
+
+    Serial.print(" | Wrist:");
+    Serial.print(wristAngle, 1);
+
+    Serial.print(" | Normal:");
+    Serial.print(normalPose);
+
+    Serial.print(" | Mining:");
+    Serial.println(mining);
+  }
+
+#endif
+
+  delay(1);
+}
